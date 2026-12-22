@@ -111,7 +111,7 @@ number:
     id: tempmax
     name: "Max Temp."
     min_value: 41
-    max_value: 60
+    max_value: 70
     step: 1
     optimistic: True
     unit_of_measurement: "°C"
