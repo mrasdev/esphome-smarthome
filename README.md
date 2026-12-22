@@ -2,7 +2,7 @@
 
 ESPHome device configurations for my home automation setup, integrated with Home Assistant.
 
-All devices share the same base setup: ESP32 (esp-idf framework), encrypted Home Assistant native API, OTA updates, a local web server on port 80, and a WiFi fallback hotspot (`<device> Fallback Hotspot`) that comes up if the configured network can't be reached. A "Heartbeat" button blinks the onboard status LED twice, mainly to visually confirm a device is reachable/responsive. Diagnostic WiFi signal sensors are disabled by default in Home Assistant (can be enabled per-device if needed).
+All devices share the same base setup: ESP32 (esp-idf framework), encrypted Home Assistant native API, OTA updates, a local web server, and a WiFi fallback hotspot (`<device> Fallback Hotspot`) that comes up if the configured network can't be reached. A "Heartbeat" button blinks the onboard status LED twice, mainly to visually confirm a device is reachable/responsive. Diagnostic WiFi signal sensors are disabled by default in Home Assistant (can be enabled per-device if needed).
 
 ## Devices
 
@@ -27,7 +27,7 @@ Tracks the garage door position via two limit reed switches and drives the door 
 - `GPIO04` – status LED
 
 **Logic**
-- `door_closed` / `door_open` are debounced with a `delayed_on_off` filter (2s/1s and 4s/2s) since the reed switches can bounce while the door is moving through the end positions.
+- `door_closed` / `door_open` are debounced with a `delayed_on_off` filter since the reed switches can bounce while the door is moving through the end positions.
 - Two template binary sensors, `Door Opening` and `Door Closing`, track the movement direction while the door is between both end positions: leaving the *closed* position sets `Door Opening`, leaving the *open* position sets `Door Closing`. Reaching either end position clears both flags again.
 - The `cover` entity only reports `open`/`closed` (via `door_closed`), it does **not** feed `Door Opening`/`Door Closing` into the cover's `current_operation` — ESPHome's template cover only supports `COVER_OPEN`/`COVER_CLOSED` in its state lambda; showing a live "opening/closing" animation in Home Assistant would require calling `cover.template.publish` with `current_operation` separately. Left as-is for now (not tested).
 - `open_action`, `close_action` and `stop_action` all trigger the exact same relay pulse (`door_drive`) — this is intentional, matching the opener's single-button toggle behavior (press = start/stop/reverse depending on current state), not a bug.
@@ -46,8 +46,8 @@ Detects mail deliveries using two sensors: a `slot` sensor that triggers when so
 - `GPIO04` – status LED
 
 **Logic**
-- `Mail Items` (`dropped`) is a counter, incremented once a delivery is detected. Because emptying the box (opening the flap) mechanically also triggers the slot sensor, a `slot_open_script` waits 10 seconds after the slot triggers before incrementing — using `mode: restart` so repeated slot triggers (e.g. several letters delivered together) only count as **one delivery**, not one per letter. This is intentional: the counter tracks *deliveries*, not individual pieces of mail.
-- Opening the flap immediately sets `Flap Opened` and resets `Mail Items` to 0 (you're retrieving the mail). `Flap Opened` stays `true` for 10 seconds after the flap is closed again, so that the slot sensor bump caused by emptying the box doesn't get mistaken for a new delivery.
+- `Mail Items` (`dropped`) is a counter, incremented once a delivery is detected. Because emptying the box (opening the flap) mechanically also triggers the slot sensor, a `slot_open_script` waits a short time after the slot triggers before incrementing — using `mode: restart` so repeated slot triggers (e.g. several letters delivered together) only count as **one delivery**, not one per letter. This is intentional: the counter tracks *deliveries*, not individual pieces of mail.
+- Opening the flap immediately sets `Flap Opened` and resets `Mail Items` to 0 (you're retrieving the mail). `Flap Opened` stays `true` for a short time after the flap is closed again, so that the slot sensor bump caused by emptying the box doesn't get mistaken for a new delivery.
 - `Mail Delivered` (`loaded`) is derived from `Mail Items > 0` and switches the status LED on/off accordingly.
 - The `dropped` counter is **not** persisted across a reboot/power loss (no flash restore) — intentional, an inaccurate count after a power outage is not considered a problem.
 - A manual `Reset` button is available to zero the counter directly.
@@ -63,10 +63,10 @@ Counts water flow pulses (1 pulse = 1 liter) and reports both a flow rate and a 
 - `GPIO04` – status LED
 
 **Logic**
-- `Flow Rate` (l/min) is the `pulse_meter` platform's live rate, hardware-debounced (`internal_filter: 10ms`) plus a software `debounce: 100ms` filter, with a 60s timeout that resets the rate to 0 once flow stops.
-- `Consumption` (m³) is the pulse meter's `total` sub-sensor. Its filter lambda mirrors every new raw pulse count into the `flash_total_pulses` global, which is flash-persisted (`flash_write_interval: 5min`) and restored on boot via `pulse_meter.set_total_pulses`, so the cumulative reading survives a reboot.
+- `Flow Rate` (l/min) is the `pulse_meter` platform's live rate, debounced in hardware (`internal_filter`) and software (`debounce`), with a timeout that resets the rate to 0 once flow stops.
+- `Consumption` (m³) is the pulse meter's `total` sub-sensor. Its filter lambda mirrors every new raw pulse count into the `flash_total_pulses` global, which is flash-persisted and restored on boot via `pulse_meter.set_total_pulses`, so the cumulative reading survives a reboot.
 - A custom Home Assistant API action, `set_total`, lets you recalibrate the counter to match the physical meter's dial. Calling it also updates `flash_total_pulses` correctly, because `set_total_pulses` internally publishes the new state through the same filter pipeline as a real pulse — verified against the ESPHome source, not just assumed.
-- Because flash writes only happen every 5 minutes, up to ~5 minutes of consumption can theoretically be lost on a power failure between writes. Accepted trade-off (reduces flash wear), not considered a problem.
+- Because flash writes only happen periodically (`flash_write_interval`), consumption since the last write can be lost on a power failure. Accepted trade-off (reduces flash wear), not considered a problem.
 
 ---
 
@@ -76,16 +76,16 @@ Boosts a kitchen radiator with a PWM-controlled fan, adjusting fan speed based o
 
 **Wiring**
 - `GPIO16` – 1-Wire bus for the Dallas temperature sensor (`tempreal`, flow temperature)
-- `GPIO17` – PWM output driving the fan (`fanpwm`, 25kHz)
+- `GPIO17` – PWM output driving the fan (`fanpwm`)
 - `GPIO04` – status LED
 
 **Logic**
 - `Fan Speed` (`fanpower`) is computed by a lambda with this priority:
   1. If `Auto` (`mode_auto`) is off → use the `Manual` (`manualpwr`) percentage directly.
-  2. Else if `Turbo` (`mode_turbo`) is on → force `max_out` (98%, the PWM value above which the fan is effectively at full speed).
-  3. Else, linearly interpolate fan speed between `min_out` (10%) and `max_out` based on where the current flow temperature sits between `Min Temp.` and `Max Temp.` — below `Min Temp.` the fan is off, above `Max Temp.` it's at `max_out`.
-- `Min Temp.` (20–40 °C) and `Max Temp.` (41–60 °C) have non-overlapping ranges on purpose, so `Max Temp.` can never be ≤ `Min Temp.` — this prevents a division-by-zero in the interpolation formula above.
-- Both set-points are persisted across reboots via `flash_tempmin`/`flash_tempmax` globals (`flash_write_interval: 5min`) and restored on boot by publishing their saved value back into the corresponding number entity.
+  2. Else if `Turbo` (`mode_turbo`) is on → force `max_out` (the PWM value above which the fan is effectively at full speed).
+  3. Else, linearly interpolate fan speed between `min_out` and `max_out` based on where the current flow temperature sits between `Min Temp.` and `Max Temp.` — below `Min Temp.` the fan is off, above `Max Temp.` it's at `max_out`.
+- `Min Temp.` and `Max Temp.` have non-overlapping ranges on purpose, so `Max Temp.` can never be ≤ `Min Temp.` — this prevents a division-by-zero in the interpolation formula above.
+- Both set-points are persisted across reboots via `flash_tempmin`/`flash_tempmax` globals and restored on boot by publishing their saved value back into the corresponding number entity.
 - `Auto` restores its last state on boot (defaults to on if never set); `Turbo` always starts off after a reboot — intentional, so the fan doesn't unexpectedly blast at full speed after a power cycle.
 - The status LED lights up whenever the fan is running at/above `max_out`, or while the temperature reading is unavailable (`NaN`, e.g. right after boot before the first sensor reading arrives).
 
@@ -102,8 +102,8 @@ Controls a 5-zone garden sprinkler system with a shared pump, using ESPHome's `s
 - `GPIO04` – status LED
 
 **Logic**
-- The `sprinkler` component (`sprinkler_ctrlr`) exposes one HA-visible zone per valve, each with its own enable switch and a configurable run-duration number: `Mountain` (valve1), `Terrace` (valve3), `North` (valve2), `Stairs` (valve5), `Plants` (valve4). It sequences zones automatically, including a 2s valve/pump overlap and 2s start/stop delays so the pump isn't switched under a closed valve.
-- Independently of the `sprinkler` component's own scheduling, every valve switch has a hardcoded 1-hour auto-off, and the pump (`master`) has a hardcoded 5-hour auto-off. This is a hardware-level failsafe: even if the `sprinkler` component's logic misbehaves, no valve or the pump can stay on indefinitely.
+- The `sprinkler` component (`sprinkler_ctrlr`) exposes one HA-visible zone per valve, each with its own enable switch and a configurable run-duration number: `Mountain` (valve1), `Terrace` (valve3), `North` (valve2), `Stairs` (valve5), `Plants` (valve4). It sequences zones automatically, including a valve/pump overlap and start/stop delays so the pump isn't switched under a closed valve.
+- Independently of the `sprinkler` component's own scheduling, every valve switch has a hardcoded auto-off, and so does the pump (`master`), with a longer limit. This is a hardware-level failsafe: even if the `sprinkler` component's logic misbehaves, no valve or the pump can stay on indefinitely.
 - The pump switch (`master`) is intentionally exposed in Home Assistant (not `internal: true` like the individual valves), allowing it to be triggered directly outside of the sprinkler sequencing if needed.
 
 ---
